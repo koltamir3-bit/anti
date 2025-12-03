@@ -10,7 +10,7 @@ import socket
 import urllib.request
 import urllib.parse
 from datetime import datetime
-import psutil # لا نزال نحتاجه لاستخراج المسار الكامل (exe path)
+import psutil 
 import subprocess 
 
 # =========================================================
@@ -50,6 +50,13 @@ except ImportError:
                 {'pid': p.pid, 'name': p.name()} 
                 for p in psutil.process_iter(['pid', 'name'])
             ]
+            
+        # محاكاة لدالة الاتصالات المشبوهة (لا تستخدم الآن في البايثون)
+        @staticmethod
+        def get_suspicious_connections(ports):
+             # في وضع محاكاة البايثون، نفترض إرجاع قائمة فارغة
+             return []
+             
     fast_monitor = FastCalcFallback()
 # =========================================================
 
@@ -93,20 +100,30 @@ except ImportError:
         def quarantine_file(self, path): return True, "تم الحجر"
         def restore_file(self, path): return True, "تم الاسترجاع"
         def delete_quarantined_file(self, path): return True, "تم حذف المحجور"
-    class FullSystemScanThread(QThread): pass
-    class UpdateThread(QThread): pass
+    class FullSystemScanThread(QThread):
+        progress_signal = pyqtSignal(int)
+        file_signal = pyqtSignal(str)
+        threat_signal = pyqtSignal(str, str)
+        finished_signal = pyqtSignal(str)
+        def __init__(self, custom_path=None): super().__init__()
+        def run(self): self.finished_signal.emit("تم الانتهاء")
+        def stop(self): pass
+    class UpdateThread(QThread):
+        finished_signal = pyqtSignal(str)
+        def run(self): self.finished_signal.emit("تم التحديث")
     class Prayer: pass
     class PrayerConf: pass
     
     
 # --- إعدادات عالية الدقة (High-DPI Fixes - الحل الجذري عبر Windows API) ---
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
-except Exception:
-    try:
-        ctypes.windll.user32.SetProcessDpiAwareness()
-    except Exception:
-        pass
+# **تم تعليق كود DPI لتجنب التعارضات التي تسبب تشوّه الخطوط في PyQt6**
+# try:
+#     ctypes.windll.shcore.SetProcessDpiAwareness(2)
+# except Exception:
+#     try:
+#         ctypes.windll.user32.SetProcessDpiAwareness()
+#     except Exception:
+#         pass
 
 os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "1"
 os.environ["QT_SCALE_FACTOR_ROUNDING_POLICY"] = "PassThrough"
@@ -122,6 +139,112 @@ APP_NAME = "الذرع الذهبي"
 AUTHOR = "Ismail Man 54"
 SETTINGS_FILE = "settings.json"
 
+# =========================================================
+# === Fix 10 & 11: Global Image Cache - Load once, pre-scaled ===
+# =========================================================
+class ImageCache:
+    """Singleton cache for all application images - loaded once at startup"""
+    _instance = None
+    _cache = {}
+    
+    @classmethod
+    def get_instance(cls):
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+    
+    @classmethod
+    def get_pixmap(cls, path, width=None, height=None, smooth=False):
+        """Get a cached pixmap, optionally scaled to exact size"""
+        cache_key = f"{path}_{width}_{height}_{smooth}"
+        
+        if cache_key not in cls._cache:
+            if os.path.exists(path):
+                pm = QPixmap(path)
+                if width and height:
+                    transform_mode = Qt.TransformationMode.SmoothTransformation if smooth else Qt.TransformationMode.FastTransformation
+                    pm = pm.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatio, transform_mode)
+                cls._cache[cache_key] = pm
+            else:
+                cls._cache[cache_key] = QPixmap()  # Empty pixmap for missing files
+        
+        return cls._cache[cache_key]
+    
+    @classmethod
+    def get_icon(cls, path, size=None):
+        """Get a cached QIcon"""
+        if size:
+            pm = cls.get_pixmap(path, size, size, smooth=True)
+            return QIcon(pm)
+        
+        cache_key = f"icon_{path}"
+        if cache_key not in cls._cache:
+            cls._cache[cache_key] = QIcon(path) if os.path.exists(path) else QIcon()
+        return cls._cache[cache_key]
+    
+    @classmethod 
+    def preload_common_icons(cls):
+        """Preload commonly used icons at startup"""
+        common_icons = [
+            ("icons/main.png", 500, 500, True),
+            ("icons/terminal.png", 24, 24, True),
+            ("icons/cpu.png", 20, 20, True),
+            ("icons/ram.png", 20, 20, True),
+            ("icons/process.png", 20, 20, True),
+            ("icons/port.png", 20, 20, True),
+            ("icons/ip.png", 20, 20, True),
+            ("icons/clean.png", 40, 40, True),
+            ("icons/update.png", 40, 40, True),
+            ("icons/block.png", 40, 40, True),
+            ("icons/eye.png", 40, 40, True),
+            ("icons/stop.png", 24, 24, True),
+        ]
+        for icon_info in common_icons:
+            path, w, h, smooth = icon_info
+            cls.get_pixmap(path, w, h, smooth)
+
+# =========================================================
+# === Fix 8: Pre-render glow effect on shield image ===
+# =========================================================
+def create_glowing_pixmap(source_pixmap, glow_color, glow_radius=40):
+    """Create a pixmap with pre-rendered glow effect (done once, not every frame)"""
+    if source_pixmap.isNull():
+        return source_pixmap
+    
+    # Create larger canvas to accommodate glow
+    padding = glow_radius
+    result_size = source_pixmap.size() + QSize(padding * 2, padding * 2)
+    
+    result = QPixmap(result_size)
+    result.fill(Qt.GlobalColor.transparent)
+    
+    painter = QPainter(result)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    
+    # Draw the glow (simplified radial glow simulation)
+    # We draw multiple slightly transparent copies offset in a circle pattern
+    glow_steps = 8
+    for i in range(glow_steps, 0, -1):
+        alpha = int(30 * (i / glow_steps))
+        offset = int(glow_radius * (i / glow_steps) * 0.3)
+        
+        painter.setOpacity(alpha / 255.0)
+        # Draw in 8 directions for glow spread
+        for angle in range(0, 360, 45):
+            rad = math.radians(angle)
+            dx = int(math.cos(rad) * offset)
+            dy = int(math.sin(rad) * offset)
+            painter.drawPixmap(padding + dx, padding + dy, source_pixmap)
+    
+    # Draw the main image on top
+    painter.setOpacity(1.0)
+    painter.drawPixmap(padding, padding, source_pixmap)
+    painter.end()
+    
+    return result
+# =========================================================
+
 # >>>>>> المنافذ المشبوهة
 SUSPICIOUS_PORTS = {
     4444: "Metasploit", 
@@ -132,7 +255,7 @@ SUSPICIOUS_PORTS = {
 }
 
 # =========================================================
-# === خيوط الحماية والمراقبة ===
+# === خيوط الحماية والمراقبة (زيادة فترات النوم) ===
 # =========================================================
 
 class ProtectionThread(QThread):
@@ -293,8 +416,8 @@ class ProcessGuardThread(QThread):
             except Exception:
                 pass
             
-            # زيادة وقت النوم قليلاً
-            time.sleep(5)
+            # زيادة وقت النوم لتقليل استهلاك الطاقة
+            time.sleep(15) 
             
 class NetstatMonitorThread(QThread):
     suspicious_connection_signal = pyqtSignal(dict)
@@ -315,7 +438,6 @@ class NetstatMonitorThread(QThread):
         while self._running:
             try:
                 # === استخدام دالة C السريعة جداً ===
-                # هذه الدالة لا تجلب إلا الاتصالات المشبوهة، مما يوفر 90% من الرام
                 alerts = fast_monitor.get_suspicious_connections(SUSPICIOUS_PORTS)
                 
                 for alert in alerts:
@@ -347,10 +469,144 @@ class NetstatMonitorThread(QThread):
                      self.checked_connections.clear()
                      self.run_cycle_count = 0
                 
-                time.sleep(10) # فحص كل 10 ثواني (آمن وسريع الآن)
+                # زيادة وقت النوم لتقليل استهلاك الطاقة
+                time.sleep(20) 
                 
             except Exception as e:
-                time.sleep(10)
+                time.sleep(20) 
+# =========================================================
+
+# =========================================================
+# === USB Guard Thread - مراقبة أجهزة USB ===
+# =========================================================
+class USBGuardThread(QThread):
+    """Monitor for new USB drives and trigger auto-scan"""
+    usb_detected_signal = pyqtSignal(str, str)  # (drive_letter, drive_label)
+    scan_request_signal = pyqtSignal(str)  # Request scan of drive path
+    alert_signal = pyqtSignal(str)  # General alerts
+    
+    # Drive type constants
+    DRIVE_REMOVABLE = 2
+    DRIVE_FIXED = 3
+    DRIVE_CDROM = 5
+    
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._running = True
+        self._enabled = True  # Can be toggled
+        self.known_drives = set()
+        self._init_known_drives()
+    
+    def _get_logical_drives(self):
+        """Get all available drive letters using Windows API"""
+        drives = set()
+        try:
+            bitmask = ctypes.windll.kernel32.GetLogicalDrives()
+            for i in range(26):
+                if bitmask & (1 << i):
+                    drives.add(chr(ord('A') + i))
+        except:
+            pass
+        return drives
+    
+    def _init_known_drives(self):
+        """Initialize with currently connected drives"""
+        self.known_drives = self._get_logical_drives()
+    
+    def _get_drive_type(self, drive_letter):
+        """Get drive type using Windows API"""
+        try:
+            drive_type = ctypes.windll.kernel32.GetDriveTypeW(f"{drive_letter}:\\")
+            return drive_type
+        except:
+            return 0
+    
+    def _get_drive_label(self, drive_letter):
+        """Get volume label of drive"""
+        try:
+            kernel32 = ctypes.windll.kernel32
+            volume_name_buffer = ctypes.create_unicode_buffer(1024)
+            file_system_buffer = ctypes.create_unicode_buffer(1024)
+            serial_number = ctypes.c_ulong()
+            max_component_length = ctypes.c_ulong()
+            file_system_flags = ctypes.c_ulong()
+            
+            result = kernel32.GetVolumeInformationW(
+                f"{drive_letter}:\\",
+                volume_name_buffer,
+                ctypes.sizeof(volume_name_buffer),
+                ctypes.byref(serial_number),
+                ctypes.byref(max_component_length),
+                ctypes.byref(file_system_flags),
+                file_system_buffer,
+                ctypes.sizeof(file_system_buffer)
+            )
+            
+            if result:
+                return volume_name_buffer.value or "USB Drive"
+            return "USB Drive"
+        except:
+            return "USB Drive"
+    
+    def _is_usb_drive(self, drive_letter):
+        """Check if drive is a USB drive (removable or USB hard drive)"""
+        drive_type = self._get_drive_type(drive_letter)
+        
+        # Type 2 = Removable (USB flash drives)
+        if drive_type == self.DRIVE_REMOVABLE:
+            return True
+        
+        # Type 3 = Fixed - could be USB hard drive, check if it's not C: or D:
+        # We consider new fixed drives (not system drives) as potential USB HDDs
+        if drive_type == self.DRIVE_FIXED and drive_letter not in ('C', 'D'):
+            return True
+        
+        return False
+    
+    def set_enabled(self, enabled):
+        """Enable or disable USB monitoring"""
+        self._enabled = enabled
+    
+    def is_enabled(self):
+        return self._enabled
+    
+    def stop(self):
+        self._running = False
+    
+    def run(self):
+        while self._running:
+            try:
+                if self._enabled:
+                    # Get current drives using Windows API
+                    current_drives = self._get_logical_drives()
+                    
+                    # Detect new drives
+                    new_drives = current_drives - self.known_drives
+                    
+                    for drive_letter in new_drives:
+                        # Check if it's a USB drive
+                        if self._is_usb_drive(drive_letter):
+                            drive_label = self._get_drive_label(drive_letter)
+                            drive_path = f"{drive_letter}:\\"
+                            
+                            # Emit signals
+                            self.usb_detected_signal.emit(drive_letter, drive_label)
+                            self.alert_signal.emit(f"🔌 تم اكتشاف USB: {drive_label} ({drive_letter}:)")
+                            
+                            # Small delay to ensure drive is ready
+                            time.sleep(1)
+                            
+                            # Request scan
+                            self.scan_request_signal.emit(drive_path)
+                    
+                    # Detect removed drives (update known drives)
+                    self.known_drives = current_drives
+                
+                # Check every 2 seconds
+                time.sleep(2)
+                
+            except Exception:
+                time.sleep(2)
 # =========================================================
 
 # ==================== باقي الكلاسات (UI) ====================
@@ -361,6 +617,7 @@ class TypewriterLabel(QLabel):
         self.full_text = text
         self.current_idx = 0
         self.cursor_state = True
+        self._last_text = ""  # Fix 3: Track last text to avoid redundant setText
         
         self.type_timer = QTimer(self)
         self.type_timer.timeout.connect(self._type_step)
@@ -372,8 +629,13 @@ class TypewriterLabel(QLabel):
 
     def _type_step(self):
         self.current_idx += 1
-        displayed_text = self.full_text[:self.current_idx]
-        self.setText(displayed_text + ("_" if self.cursor_state else ""))
+        cursor = "_" if self.cursor_state else ""
+        new_text = self.full_text[:self.current_idx] + cursor
+        
+        # Fix 3: Only update if text actually changed
+        if new_text != self._last_text:
+            self._last_text = new_text
+            self.setText(new_text)
         
         if self.current_idx > len(self.full_text) + 20: 
             self.current_idx = 0
@@ -381,7 +643,25 @@ class TypewriterLabel(QLabel):
     def _blink_cursor(self):
         self.cursor_state = not self.cursor_state
         if self.current_idx >= len(self.full_text):
-             self.setText(self.full_text + ("_" if self.cursor_state else ""))
+            cursor = "_" if self.cursor_state else ""
+            new_text = self.full_text + cursor
+            # Fix 3: Only update if text actually changed
+            if new_text != self._last_text:
+                self._last_text = new_text
+                self.setText(new_text)
+    
+    # Fix 5: Methods to stop/start timers when hidden
+    def stop_animation(self):
+        if self.type_timer.isActive():
+            self.type_timer.stop()
+        if self.blink_timer.isActive():
+            self.blink_timer.stop()
+    
+    def start_animation(self):
+        if not self.type_timer.isActive():
+            self.type_timer.start(50)
+        if not self.blink_timer.isActive():
+            self.blink_timer.start(500)
 
 class FlippingIcon(QLabel):
     def __init__(self, icon_path, parent=None):
@@ -389,32 +669,67 @@ class FlippingIcon(QLabel):
         self.setFixedSize(30, 30)
         self.setStyleSheet("background: transparent; border: none;")
         self.original_pixmap = QPixmap(icon_path).scaled(24, 24, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        self.angle = 0
+        
+        # Fix 7: Pre-cache frames for the flip animation (36 frames = 10 degree steps)
+        self.cached_frames = []
+        self._precache_frames()
+        
+        self.frame_index = 0
+        self.last_frame_index = -1  # Fix 3: Track last frame to avoid redundant updates
         
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._animate)
-        self.timer.start(50) 
+        self.timer.start(50)
+    
+    def _precache_frames(self):
+        """Fix 7: Pre-render all flip animation frames"""
+        widget_w, widget_h = 30, 30
+        pm_w, pm_h = self.original_pixmap.width(), self.original_pixmap.height()
+        
+        for angle in range(0, 360, 10):
+            scale_x = math.cos(math.radians(angle))
+            
+            frame = QPixmap(widget_w, widget_h)
+            frame.fill(Qt.GlobalColor.transparent)
+            
+            painter = QPainter(frame)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            
+            painter.translate(widget_w / 2, widget_h / 2)
+            painter.scale(scale_x, 1.0)
+            painter.translate(-widget_w / 2, -widget_h / 2)
+            
+            x = (widget_w - pm_w) // 2
+            y = (widget_h - pm_h) // 2
+            painter.drawPixmap(x, y, self.original_pixmap)
+            painter.end()
+            
+            self.cached_frames.append(frame)
 
     def _animate(self):
-        self.angle += 10
-        if self.angle >= 360:
-            self.angle = 0
-        self.update() 
+        self.frame_index = (self.frame_index + 1) % len(self.cached_frames)
+        
+        # Fix 3: Only update if frame actually changed
+        if self.frame_index != self.last_frame_index:
+            self.last_frame_index = self.frame_index
+            # Fix 2: Update only the icon region
+            self.update(self.rect())
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        
-        scale_x = math.cos(math.radians(self.angle))
-        
-        painter.translate(self.width() / 2, self.height() / 2)
-        painter.scale(scale_x, 1.0) 
-        painter.translate(-self.width() / 2, -self.height() / 2)
-        
-        x = (self.width() - self.original_pixmap.width()) // 2
-        y = (self.height() - self.original_pixmap.height()) // 2
-        painter.drawPixmap(x, y, self.original_pixmap)
+        # Fix 7: Just draw the cached frame - no calculations
+        if self.cached_frames:
+            painter = QPainter(self)
+            painter.drawPixmap(0, 0, self.cached_frames[self.frame_index])
+    
+    # Fix 5: Methods to stop/start timer when hidden
+    def stop_animation(self):
+        if self.timer.isActive():
+            self.timer.stop()
+    
+    def start_animation(self):
+        if not self.timer.isActive():
+            self.timer.start(50)
 
 class LiveMonitorFrame(QFrame):
     def __init__(self, font_ar, font_en, parent=None):
@@ -423,15 +738,15 @@ class LiveMonitorFrame(QFrame):
         self.font_en = font_en
         self.scan_y = 0
         self.scan_speed = 2
-        
-        self.animations = []
-        self.effects = []
+        self.last_scan_y = -1  # Fix 3: Track last position to avoid redundant updates
         
         self.setup_ui()
         
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self.animate_scan)
         self.anim_timer.start(50)
+        
+        # Fix 9: REMOVED opacity_timer - no more opacity effects on icons
 
     def setup_ui(self):
         self.setFixedWidth(680)
@@ -458,7 +773,9 @@ class LiveMonitorFrame(QFrame):
             
         self.title_lbl = TypewriterLabel("مراقب النظام الحي")
         f_title = QFont(self.font_ar, 12, QFont.Weight.Bold)
-        f_title.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+        # تطبيق استراتيجية التنعيم وجودة العرض
+        f_title.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality) 
+        
         self.title_lbl.setFont(f_title)
         
         self.title_lbl.setStyleSheet("color: #00FF00; background: transparent; border: none;")
@@ -506,22 +823,14 @@ class LiveMonitorFrame(QFrame):
         icon_lbl.setFixedSize(24, 24)
         icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
-        if os.path.exists(f"icons/{icon_name}"):
-            pix = QPixmap(f"icons/{icon_name}").scaled(20, 20, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        # Fix 10 & 11: Use cached, pre-scaled pixmap
+        icon_path = f"icons/{icon_name}"
+        pix = ImageCache.get_pixmap(icon_path, 20, 20, smooth=True)
+        if not pix.isNull():
             icon_lbl.setPixmap(pix)
         
-        opacity_effect = QGraphicsOpacityEffect(icon_lbl)
-        icon_lbl.setGraphicsEffect(opacity_effect)
-        self.effects.append(opacity_effect)
-        
-        anim = QPropertyAnimation(opacity_effect, b"opacity")
-        anim.setDuration(1500 + random.randint(0, 500))
-        anim.setStartValue(0.4)
-        anim.setEndValue(1.0)
-        anim.setEasingCurve(QEasingCurve.Type.InOutSine)
-        anim.setLoopCount(-1)
-        anim.start()
-        self.animations.append(anim)
+        # Fix 9: REMOVED QGraphicsOpacityEffect - it causes expensive recompositing
+        # Icons are now static (no pulsing animation) - much lower CPU usage
         
         v_layout.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignCenter)
         
@@ -531,8 +840,8 @@ class LiveMonitorFrame(QFrame):
         t_layout.setSpacing(0)
         
         f_ar = QFont(self.font_ar, 11) 
-        f_ar.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
-        f_ar.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
+        # تطبيق استراتيجية التنعيم وجودة العرض
+        f_ar.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality) 
         
         title_lbl = QLabel(title_text)
         title_lbl.setFont(f_ar)
@@ -543,7 +852,7 @@ class LiveMonitorFrame(QFrame):
         font_size = 11 if is_ip else 13 
         f_en = QFont(self.font_en, font_size, QFont.Weight.Bold)
         f_en.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
-        f_en.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
+        # تم إزالة setHintingPreference لـ f_en لتبسيط استراتيجية العرض
         
         val_lbl = QLabel(init_val)
         val_lbl.setFont(f_en)
@@ -560,7 +869,12 @@ class LiveMonitorFrame(QFrame):
         self.scan_y += self.scan_speed
         if self.scan_y > self.height():
             self.scan_y = -20
-        self.update()
+        
+        # Fix 3: Only update if position actually changed significantly
+        if abs(self.scan_y - self.last_scan_y) >= 1:
+            self.last_scan_y = self.scan_y
+            # Fix 2: Update only the scan line region instead of full widget
+            self.update(0, max(0, self.scan_y - 5), self.width(), 30)
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -573,6 +887,26 @@ class LiveMonitorFrame(QFrame):
         grad.setColorAt(1, QColor(0, 255, 0, 0))
         
         painter.fillRect(0, self.scan_y, self.width(), 20, grad)
+    
+    # Fix 5: Methods to stop/start all animations when hidden
+    # Fix 9: Simplified - no more opacity timer
+    def stop_all_animations(self):
+        if self.anim_timer.isActive():
+            self.anim_timer.stop()
+        # Stop child widget animations
+        if hasattr(self, 'flip_icon'):
+            self.flip_icon.stop_animation()
+        if hasattr(self, 'title_lbl'):
+            self.title_lbl.stop_animation()
+    
+    def start_all_animations(self):
+        if not self.anim_timer.isActive():
+            self.anim_timer.start(50)
+        # Start child widget animations
+        if hasattr(self, 'flip_icon'):
+            self.flip_icon.start_animation()
+        if hasattr(self, 'title_lbl'):
+            self.title_lbl.start_animation()
 
 class ProtectionToggle(QPushButton):
     toggled = pyqtSignal(bool)
@@ -649,7 +983,9 @@ class MarqueeLabel(QWidget):
 
     def set_font(self, font_family, size):
         f = QFont(font_family, size, QFont.Weight.Bold)
-        f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+        # تطبيق استراتيجية التنعيم وجودة العرض
+        f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality) 
+             
         self.current_font = f
         self.setFont(f)
 
@@ -728,12 +1064,12 @@ class ScanResultsDialog(QDialog):
         
         header = QLabel(f"⚠️ {scan_title}")
         header.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.setStyleSheet("font-size: 22px; font-weight: bold; color: #ff0000; margin-bottom: 5px;")
+        header.setStyleSheet("font-size: 22px; font-weight: bold; color: #ff0000; margin-bottom: 5px; font-family: 'Noto Kufi Arabic';")
         layout.addWidget(header)
         
         sub_header = QLabel(f"تم العثور على {len(self.threats)} تهديد/فيروس")
         sub_header.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sub_header.setStyleSheet("font-size: 16px; color: #ff5555; margin-bottom: 10px;")
+        sub_header.setStyleSheet("font-size: 16px; color: #ff5555; margin-bottom: 10px; font-family: 'Noto Kufi Arabic';")
         layout.addWidget(sub_header)
         
         self.list_widget = QListWidget()
@@ -837,7 +1173,7 @@ class SettingsDialog(QDialog):
                 min-height: 35px;
                 border-radius: 5px; 
                 font-size: 16px; 
-                font-family: 'Ubuntu', sans-serif; 
+                font-family: 'Noto Kufi Arabic'; 
                 font-weight: bold;
             }
             QLineEdit:focus { 
@@ -851,7 +1187,7 @@ class SettingsDialog(QDialog):
                 padding: 12px 25px; 
                 font-weight: bold; 
                 font-size: 14px; 
-                font-family: 'Noto Kufi Arabic';
+                font-family: 'Noto Kufi Arabic'; 
             }
             QPushButton:hover { background-color: #ffe680; }
             QPushButton#CancelBtn { background-color: #444; color: white; }
@@ -861,7 +1197,7 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(25, 25, 25, 25)
         header = QLabel("إعدادات المنطقة (لحساب الإحداثيات)")
         header.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.setStyleSheet("font-size: 20px; margin-bottom: 15px; color: white; font-weight: bold;")
+        header.setStyleSheet("font-size: 20px; margin-bottom: 15px; color: white; font-weight: bold; font-family: 'Noto Kufi Arabic';")
         layout.addWidget(header)
         form = QFormLayout()
         form.setSpacing(20)
@@ -899,21 +1235,30 @@ class VirusActionDialog(QDialog):
         self.setStyleSheet("""
             QDialog { background-color: #1a0505; border: 3px solid #D4AF37; border-radius: 15px; }
             QLabel { color: white; font-size: 14px; font-family: 'Noto Kufi Arabic'; }
-            QLabel#Header { color: #ff0000; font-size: 20px; font-weight: bold; }
+            QLabel#Header { color: #ff0000; font-size: 20px; font-weight: bold; font-family: 'Noto Kufi Arabic'; } 
             QPushButton { border-radius: 8px; padding: 10px; font-weight: bold; font-size: 14px; color: white; font-family: 'Noto Kufi Arabic'; }
-            QPushButton#Allow { background-color: #008000; }
-            QPushButton#Deny { background-color: #ff0000; }
+            QPushButton#Quarantine { background-color: #D4AF37; color: black; }
+            QPushButton#Delete { background-color: #ff0000; }
+            QPushButton#Ignore { background-color: #555; }
         """)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(30, 30, 30, 30)
-        layout.addWidget(QLabel("☠️", alignment=Qt.AlignmentFlag.AlignCenter))
+        
+        icon_lbl = QLabel("☠️")
+        icon_lbl.setFont(QFont("Arial", 40)) 
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(icon_lbl)
+        
         head = QLabel("تم اكتشاف ملف ضار!")
         head.setObjectName("Header")
+        head.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(head)
+        
         info = QLabel(f"نوع التهديد: {threat_name}\nالملف: {os.path.basename(file_path)}")
         info.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(info)
         layout.addSpacing(20)
+        
         btn_layout = QHBoxLayout()
         btn_q = QPushButton("حجر صحي"); btn_q.setObjectName("Quarantine")
         btn_d = QPushButton("حذف نهائي"); btn_d.setObjectName("Delete")
@@ -947,7 +1292,7 @@ class ScanOptionsDialog(QDialog):
                 padding: 15px; 
                 font-size: 15px; 
                 font-weight: bold;
-                font-family: 'Noto Kufi Arabic';
+                font-family: 'Noto Kufi Arabic'; 
                 text-align: center; 
             }
             QPushButton:hover { background-color: rgba(212, 175, 55, 0.2); border: 1px solid #D4AF37; }
@@ -1001,6 +1346,254 @@ class ScanOptionsDialog(QDialog):
             delta = e.globalPosition().toPoint() - self.oldPos
             self.move(self.x() + delta.x(), self.y() + delta.y())
             self.oldPos = e.globalPosition().toPoint()
+
+
+class USBNotificationPopup(QWidget):
+    """Avast-style notification popup for USB detection - appears in bottom right"""
+    scan_requested = pyqtSignal(str)  # Emits drive path when scan is requested
+    
+    def __init__(self, drive_letter, drive_label, drive_path):
+        super().__init__(None)  # No parent - independent window
+        self.drive_path = drive_path
+        self.result_action = False
+        
+        # Window flags for notification popup
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint | 
+            Qt.WindowType.WindowStaysOnTopHint | 
+            Qt.WindowType.Tool |
+            Qt.WindowType.BypassWindowManagerHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        
+        self.setFixedSize(380, 200)
+        
+        # Main container with styling
+        self.container = QFrame(self)
+        self.container.setGeometry(0, 0, 380, 200)
+        self.container.setStyleSheet("""
+            QFrame {
+                background-color: #0f1219;
+                border: 2px solid #D4AF37;
+                border-radius: 12px;
+            }
+        """)
+        
+        layout = QVBoxLayout(self.container)
+        layout.setContentsMargins(15, 12, 15, 12)
+        layout.setSpacing(10)
+        
+        # Header row
+        header_layout = QHBoxLayout()
+        header_layout.setSpacing(10)
+        
+        # Shield/USB Icon
+        icon_lbl = QLabel()
+        if os.path.exists("icons/usb.png"):
+            icon_lbl.setPixmap(QPixmap("icons/usb.png").scaled(
+                36, 36, Qt.AspectRatioMode.KeepAspectRatio, 
+                Qt.TransformationMode.SmoothTransformation))
+        elif os.path.exists("icons/main.png"):
+            icon_lbl.setPixmap(QPixmap("icons/main.png").scaled(
+                36, 36, Qt.AspectRatioMode.KeepAspectRatio, 
+                Qt.TransformationMode.SmoothTransformation))
+        icon_lbl.setStyleSheet("border: none; background: transparent;")
+        header_layout.addWidget(icon_lbl)
+        
+        # Title and subtitle
+        title_container = QVBoxLayout()
+        title_container.setSpacing(2)
+        
+        title_lbl = QLabel("حماية USB")
+        title_lbl.setStyleSheet("""
+            color: #D4AF37; 
+            font-size: 16px; 
+            font-weight: bold; 
+            font-family: 'Noto Kufi Arabic';
+            border: none;
+            background: transparent;
+        """)
+        title_container.addWidget(title_lbl)
+        
+        subtitle_lbl = QLabel("تم اكتشاف جهاز جديد")
+        subtitle_lbl.setStyleSheet("""
+            color: #888888; 
+            font-size: 11px; 
+            font-family: 'Noto Kufi Arabic';
+            border: none;
+            background: transparent;
+        """)
+        title_container.addWidget(subtitle_lbl)
+        
+        header_layout.addLayout(title_container)
+        header_layout.addStretch()
+        
+        # Close button
+        btn_close = QPushButton("✕")
+        btn_close.setFixedSize(24, 24)
+        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                color: #666;
+                border: none;
+                font-size: 14px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                color: #ff4444;
+            }
+        """)
+        btn_close.clicked.connect(self.close)
+        header_layout.addWidget(btn_close)
+        
+        layout.addLayout(header_layout)
+        
+        # Drive info
+        drive_info = QLabel(f"💾 {drive_label} ({drive_letter}:)")
+        drive_info.setStyleSheet("""
+            color: #00DDFF; 
+            font-size: 14px; 
+            font-weight: bold;
+            font-family: 'Noto Kufi Arabic';
+            border: none;
+            background: transparent;
+            padding: 5px 0;
+        """)
+        drive_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(drive_info)
+        
+        # Message
+        msg_lbl = QLabel("هل تريد فحص الجهاز بحثاً عن التهديدات؟")
+        msg_lbl.setStyleSheet("""
+            color: #AAAAAA; 
+            font-size: 12px; 
+            font-family: 'Noto Kufi Arabic';
+            border: none;
+            background: transparent;
+        """)
+        msg_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(msg_lbl)
+        
+        layout.addStretch()
+        
+        # Buttons
+        btn_layout = QHBoxLayout()
+        btn_layout.setSpacing(10)
+        
+        btn_skip = QPushButton("تخطي")
+        btn_skip.setFixedHeight(36)
+        btn_skip.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_skip.setStyleSheet("""
+            QPushButton {
+                background-color: rgba(80, 80, 80, 0.5);
+                color: #CCCCCC;
+                border: 1px solid #555;
+                border-radius: 8px;
+                font-size: 13px;
+                font-weight: bold;
+                font-family: 'Noto Kufi Arabic';
+                padding: 0 20px;
+            }
+            QPushButton:hover {
+                background-color: rgba(100, 100, 100, 0.6);
+                border-color: #777;
+            }
+        """)
+        btn_skip.clicked.connect(self.close)
+        
+        btn_scan = QPushButton("🔍 فحص الآن")
+        btn_scan.setFixedHeight(36)
+        btn_scan.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_scan.setStyleSheet("""
+            QPushButton {
+                background-color: rgba(0, 150, 50, 0.6);
+                color: white;
+                border: 1px solid #00AA00;
+                border-radius: 8px;
+                font-size: 13px;
+                font-weight: bold;
+                font-family: 'Noto Kufi Arabic';
+                padding: 0 25px;
+            }
+            QPushButton:hover {
+                background-color: rgba(0, 180, 60, 0.7);
+                border-color: #00DD00;
+            }
+        """)
+        btn_scan.clicked.connect(self.do_scan)
+        
+        btn_layout.addWidget(btn_skip)
+        btn_layout.addWidget(btn_scan)
+        
+        layout.addLayout(btn_layout)
+        
+        # Position in bottom right corner
+        self._position_bottom_right()
+        
+        # Slide-in animation
+        self._animate_in()
+        
+        # Auto-close after 30 seconds
+        self.auto_close_timer = QTimer(self)
+        self.auto_close_timer.setSingleShot(True)
+        self.auto_close_timer.timeout.connect(self.close)
+        self.auto_close_timer.start(30000)
+    
+    def _position_bottom_right(self):
+        """Position the popup in bottom right corner of screen"""
+        screen = QApplication.primaryScreen().availableGeometry()
+        x = screen.right() - self.width() - 20
+        y = screen.bottom() - self.height() - 20
+        self.move(x, y + self.height())  # Start below screen for animation
+    
+    def _animate_in(self):
+        """Slide-in animation from bottom"""
+        screen = QApplication.primaryScreen().availableGeometry()
+        target_y = screen.bottom() - self.height() - 20
+        
+        self.anim = QPropertyAnimation(self, b"pos")
+        self.anim.setDuration(300)
+        self.anim.setStartValue(QPoint(self.x(), screen.bottom()))
+        self.anim.setEndValue(QPoint(self.x(), target_y))
+        self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.anim.start()
+    
+    def _animate_out(self):
+        """Slide-out animation"""
+        screen = QApplication.primaryScreen().availableGeometry()
+        
+        self.anim_out = QPropertyAnimation(self, b"pos")
+        self.anim_out.setDuration(200)
+        self.anim_out.setStartValue(self.pos())
+        self.anim_out.setEndValue(QPoint(self.x(), screen.bottom() + 20))
+        self.anim_out.setEasingCurve(QEasingCurve.Type.InCubic)
+        self.anim_out.finished.connect(super().close)
+        self.anim_out.start()
+    
+    def do_scan(self):
+        """User clicked scan"""
+        self.result_action = True
+        self.scan_requested.emit(self.drive_path)
+        self.close()
+    
+    def close(self):
+        """Override close to animate out"""
+        if hasattr(self, 'auto_close_timer'):
+            self.auto_close_timer.stop()
+        self._animate_out()
+    
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.oldPos = e.globalPosition().toPoint()
+    
+    def mouseMoveEvent(self, e):
+        if hasattr(self, 'oldPos'):
+            delta = e.globalPosition().toPoint() - self.oldPos
+            self.move(self.x() + delta.x(), self.y() + delta.y())
+            self.oldPos = e.globalPosition().toPoint()
+
 
 class QuarantineManager(QDialog):
     def __init__(self, parent=None):
@@ -1068,7 +1661,7 @@ class QuarantineManager(QDialog):
         
         title = QLabel("الملفات المحجوزة")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title.setStyleSheet("font-size: 26px; font-weight: bold; color: #D4AF37; margin-bottom: 10px;")
+        title.setStyleSheet("font-size: 26px; font-weight: bold; color: #D4AF37; margin-bottom: 10px; font-family: 'Noto Kufi Arabic';")
         
         glow = QGraphicsDropShadowEffect()
         glow.setBlurRadius(20)
@@ -1080,7 +1673,7 @@ class QuarantineManager(QDialog):
         
         self.loading_lbl = QLabel("جاري تحميل الملفات... ⏳")
         self.loading_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.loading_lbl.setStyleSheet("color: #00FF00; font-weight: bold; font-size: 18px;")
+        self.loading_lbl.setStyleSheet("color: #00FF00; font-weight: bold; font-size: 18px; font-family: 'Noto Kufi Arabic';")
         layout.addWidget(self.loading_lbl)
         
         self.list_widget = QListWidget()
@@ -1164,7 +1757,7 @@ class ConnectionAlertWindow(QDialog):
         self.setStyleSheet("""
             QDialog { background-color: #1a0505; border: 3px solid #D4AF37; border-radius: 15px; }
             QLabel { color: white; font-size: 14px; font-family: 'Noto Kufi Arabic'; }
-            QLabel#Header { color: #ff0000; font-size: 20px; font-weight: bold; }
+            QLabel#Header { color: #ff0000; font-size: 20px; font-weight: bold; font-family: 'Noto Kufi Arabic'; } 
             QPushButton { border-radius: 8px; padding: 10px; font-weight: bold; font-size: 14px; color: white; font-family: 'Noto Kufi Arabic'; }
             QPushButton#Allow { background-color: #008000; }
             QPushButton#Deny { background-color: #ff0000; }
@@ -1347,9 +1940,19 @@ class ToastNotification(QWidget):
         layout.addWidget(self.icon_lbl)
         text_layout = QVBoxLayout()
         self.title_lbl = QLabel()
-        self.title_lbl.setStyleSheet("font-weight: bold; color: #D4AF37; font-size: 14px;")
+        self.title_lbl.setStyleSheet("font-weight: bold; color: #D4AF37; font-size: 14px; font-family: 'Noto Kufi Arabic';")
         self.body_lbl = QLabel()
-        self.body_lbl.setStyleSheet("font-size: 12px;")
+        self.body_lbl.setStyleSheet("font-size: 12px; font-family: 'Noto Kufi Arabic';")
+        
+        # فرض استراتيجية التنعيم وجودة العرض
+        font_title = QFont("Noto Kufi Arabic", 14, QFont.Weight.Bold)
+        font_title.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+        self.title_lbl.setFont(font_title)
+
+        font_body = QFont("Noto Kufi Arabic", 12)
+        font_body.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+        self.body_lbl.setFont(font_body)
+        
         text_layout.addWidget(self.title_lbl)
         text_layout.addWidget(self.body_lbl)
         layout.addLayout(text_layout)
@@ -1406,7 +2009,7 @@ class MainWindow(QMainWindow):
         # === تحسين: تقليل معدل التحديث إلى 25ms (40 FPS) ===
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self.update_animation)
-        self.anim_timer.start(40) # تم التعديل إلى 25ms
+        self.anim_timer.start(40) 
         
         self.prayer_cache = {}
         self.last_prayer_played = ""
@@ -1426,6 +2029,14 @@ class MainWindow(QMainWindow):
         self.conn_monitor_thread = NetstatMonitorThread(parent=self) 
         self.conn_monitor_thread.suspicious_connection_signal.connect(self.handle_suspicious_connection)
         self.conn_monitor_thread.start()
+        
+        # USB Guard Thread
+        self.is_usb_guard_active = True
+        self.usb_guard_thread = USBGuardThread(parent=self)
+        self.usb_guard_thread.alert_signal.connect(lambda msg: self.show_toast("حماية USB", msg, "icons/usb.png"))
+        self.usb_guard_thread.scan_request_signal.connect(self.on_usb_scan_request)
+        self.usb_guard_thread.start()
+        
         self.active_dialogs = {} 
         
         self.pulse_effect = QGraphicsOpacityEffect(self)
@@ -1439,9 +2050,14 @@ class MainWindow(QMainWindow):
         self.setup_tray()
         self.init_ui()
         self.check_block_status()
+        self.update_usb_guard_ui(self.is_usb_guard_active)  # Initialize USB Guard UI
         
         self.update_protection_status_ui() 
         self.refresh_prayers_offline()
+        
+        self.stats_timer = QTimer(self)
+        self.stats_timer.timeout.connect(self.update_system_stats)
+        self.stats_timer.start(5000) 
         
     def block_connection(self, process_name, remote_port):
         try:
@@ -1518,8 +2134,9 @@ class MainWindow(QMainWindow):
         self.font_main_en = QFontDatabase.applicationFontFamilies(id_en)[0] if id_en != -1 else "Arial"
         
         app_font = QFont(self.font_main_ar, 11) 
-        app_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
-        app_font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
+        # تطبيق استراتيجية التنعيم وجودة العرض
+        app_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality) 
+             
         QApplication.setFont(app_font)
 
 
@@ -1742,10 +2359,10 @@ class MainWindow(QMainWindow):
                  ))
         
         if self.is_protection_active:
-            self.glow_effect.setColor(QColor("#D4AF37")) 
+            # Fix 8: glow_effect removed - shield uses pre-rendered glow
             if not self.pulse_animation.state() == QPropertyAnimation.State.Running: self.pulse_animation.start()
         else:
-            self.glow_effect.setColor(QColor(150, 150, 150, 200)) 
+            # Fix 8: glow_effect removed - shield uses pre-rendered glow
             self.pulse_animation.stop()
             self.pulse_effect.setOpacity(1.0) 
 
@@ -1757,13 +2374,8 @@ class MainWindow(QMainWindow):
             node["x"] += node["dx"]; node["y"] += node["dy"]
             if node["x"] < 0 or node["x"] > self.width(): node["dx"] *= -1
             if node["y"] < 0 or node["y"] > self.height(): node["dy"] *= -1
-        if hasattr(self, 'glow_effect'):
-            current_radius = self.glow_effect.blurRadius()
-            if not hasattr(self, 'glow_dir'): self.glow_dir = 1
-            new_radius = current_radius + (0.8 * self.glow_dir)
-            if new_radius > 70: self.glow_dir = -1
-            elif new_radius < 20: self.glow_dir = 1
-            self.glow_effect.setBlurRadius(new_radius)
+        # Fix 8: REMOVED glow_effect animation - shield uses pre-rendered static glow
+        # This eliminates expensive per-frame blur radius changes
         self.update()
 
     # === التعديل الجوهري: استخدام Cython للرسم المجمع (Batch Drawing) ===
@@ -1864,6 +2476,7 @@ class MainWindow(QMainWindow):
         title = QLabel(APP_NAME)
         f_title = QFont(self.font_main_ar, 18, QFont.Weight.Bold)
         f_title.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+             
         title.setFont(f_title)
         title.setStyleSheet("color: #D4AF37; background: transparent; border: none; margin-top: 5px;")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1897,7 +2510,7 @@ class MainWindow(QMainWindow):
         marquee_container.addWidget(self.mosque_icon)
 
         self.marquee_label = MarqueeLabel("جاري حساب المواقيت...", speed=2)
-        self.marquee_label.set_font(self.font_main_ar, 11) 
+        self.marquee_label.set_font(self.font_main_ar, 13) 
         self.marquee_label.setStyleSheet("border: none; background: transparent; color: #00FF00;")
         marquee_container.addWidget(self.marquee_label)
 
@@ -1909,6 +2522,7 @@ class MainWindow(QMainWindow):
         self.btn_fullscan = self.create_btn("فحص النظام", "icons/fullscan.png", self.show_scan_options, side_layout)
         self.btn_clean = self.create_btn("تنظيف", "icons/clean.png", self.clean_system, side_layout)
         self.btn_block = self.create_btn("حجب المواقع", "icons/block.png", self.toggle_blocking, side_layout)
+        self.btn_usb_guard = self.create_btn("حماية USB", "icons/usb.png", self.toggle_usb_guard, side_layout)
         
         self.btn_update = self.create_btn("تحديث", "icons/update.png", self.update_software, side_layout) 
         
@@ -1966,6 +2580,7 @@ class MainWindow(QMainWindow):
         self.protection_status_lbl = QLabel("الحماية نشطة")
         f_prot = QFont(self.font_main_ar, 18, QFont.Weight.Bold)
         f_prot.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+             
         self.protection_status_lbl.setFont(f_prot)
         self.protection_status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
@@ -1988,21 +2603,17 @@ class MainWindow(QMainWindow):
         center_box.addLayout(position_layout)
         center_box.addSpacing(25) 
         
+        # Fix 8: Use pre-rendered glow instead of QGraphicsDropShadowEffect
+        # This eliminates per-frame blur calculations (HUGE CPU savings)
         self.shield_lbl = QLabel()
         if os.path.exists("icons/main.png"):
-            self.shield_lbl.setPixmap(
-                QPixmap("icons/main.png").scaled(
-                    500, 
-                    500, 
-                    Qt.AspectRatioMode.KeepAspectRatio, 
-                    Qt.TransformationMode.SmoothTransformation 
-                )
-            )
+            # Get cached, pre-scaled shield image
+            shield_pixmap = ImageCache.get_pixmap("icons/main.png", 500, 500, smooth=True)
+            # Pre-render the glow effect once (not every frame)
+            glowing_shield = create_glowing_pixmap(shield_pixmap, QColor("#D4AF37"), glow_radius=40)
+            self.shield_lbl.setPixmap(glowing_shield)
         
-        self.glow_effect = QGraphicsDropShadowEffect()
-        self.glow_effect.setBlurRadius(40) 
-        self.glow_effect.setOffset(0, 0)
-        self.shield_lbl.setGraphicsEffect(self.glow_effect)
+        # NO QGraphicsDropShadowEffect - glow is pre-rendered into the pixmap
         self.shield_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         center_box.addWidget(self.shield_lbl)
         
@@ -2065,6 +2676,12 @@ class MainWindow(QMainWindow):
         
         self.status_text = QLabel("النظام آمن ومحمي بالكامل")
         self.status_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        f_status = QFont(self.font_main_ar, 18, QFont.Weight.Bold)
+        f_status.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+             
+        self.status_text.setFont(f_status)
+        
         self.status_text.setStyleSheet(f"""
             color: #D4AF37; 
             font-size: 18px; 
@@ -2080,13 +2697,12 @@ class MainWindow(QMainWindow):
         self.status_glow_effect.setOffset(0, 0)
         self.status_text.setGraphicsEffect(self.status_glow_effect)
         
-        self.status_pulse_anim = QPropertyAnimation(self.status_glow_effect, b"blurRadius")
-        self.status_pulse_anim.setDuration(1500)
-        self.status_pulse_anim.setStartValue(10)
-        self.status_pulse_anim.setEndValue(30)
-        self.status_pulse_anim.setEasingCurve(QEasingCurve.Type.InOutSine)
-        self.status_pulse_anim.setLoopCount(-1)
-        self.status_pulse_anim.start()
+        # Fix 6: Replace QPropertyAnimation with timer-based linear interpolation
+        self.status_glow_value = 10.0
+        self.status_glow_direction = 1
+        self.status_glow_timer = QTimer(self)
+        self.status_glow_timer.timeout.connect(self._update_status_glow)
+        self.status_glow_timer.start(50)  # ~20fps for glow effect
         
         status_layout.addWidget(self.status_text)
         center_box.addWidget(self.status_container, 0, Qt.AlignmentFlag.AlignCenter)
@@ -2094,14 +2710,26 @@ class MainWindow(QMainWindow):
         self.dashboard_frame = LiveMonitorFrame(self.font_main_ar, self.font_main_en)
         center_box.addWidget(self.dashboard_frame, 0, Qt.AlignmentFlag.AlignCenter)
         
-        self.stats_timer = QTimer(self)
-        self.stats_timer.timeout.connect(self.update_system_stats)
-        self.stats_timer.start(5000) 
         
         content.addLayout(center_box)
         content.addStretch()
         
         layout.addLayout(content, 3) 
+
+    # Fix 6: Timer-based glow animation (replaces QPropertyAnimation)
+    def _update_status_glow(self):
+        step = 0.7  # Linear interpolation step for blur radius
+        self.status_glow_value += step * self.status_glow_direction
+        
+        # Bounce at boundaries (10 to 30)
+        if self.status_glow_value >= 30.0:
+            self.status_glow_value = 30.0
+            self.status_glow_direction = -1
+        elif self.status_glow_value <= 10.0:
+            self.status_glow_value = 10.0
+            self.status_glow_direction = 1
+        
+        self.status_glow_effect.setBlurRadius(self.status_glow_value)
 
     def update_system_stats(self):
         try:
@@ -2131,6 +2759,12 @@ class MainWindow(QMainWindow):
         btn.clicked.connect(f)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setMinimumHeight(65) 
+        
+        f_btn = QFont(self.font_main_ar, 18, QFont.Weight.Bold)
+        f_btn.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+             
+        btn.setFont(f_btn)
+        
         btn.setStyleSheet(f"""
             QPushButton {{ background-color: rgba(255, 255, 255, 0.08); color: white; border: 1px solid #555; padding: 0 20px; border-radius: 12px; text-align: left; font-size: 18px; font-weight: bold; font-family: '{self.font_main_ar}'; }} 
             QPushButton:hover {{ background-color: rgba(212, 175, 55, 0.3); border: 1px solid #D4AF37; padding-left: 30px; }}
@@ -2190,6 +2824,12 @@ class MainWindow(QMainWindow):
 
     def update_scan_text(self, text):
         self.status_text.setText(f"Scanning: {text[:50]}...")
+        
+        f_scan_text = QFont(self.font_main_en, 14, QFont.Weight.Bold)
+        f_scan_text.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+             
+        self.status_text.setFont(f_scan_text)
+        
         self.status_text.setStyleSheet(f"""
             color: #E0E0E0; 
             font-size: 14px; 
@@ -2202,6 +2842,12 @@ class MainWindow(QMainWindow):
     def handle_threat_found(self, file_path, threat_name):
         self.detected_threats_buffer.append((file_path, threat_name))
         self.status_text.setText(f"[!] تهديد مكتشف: {len(self.detected_threats_buffer)}")
+        
+        f_threat = QFont(self.font_main_ar, 15, QFont.Weight.Bold)
+        f_threat.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+             
+        self.status_text.setFont(f_threat)
+        
         self.status_text.setStyleSheet(f"""
             color: #FF0000; 
             font-size: 15px; 
@@ -2241,6 +2887,12 @@ class MainWindow(QMainWindow):
 
     def reset_status_text(self):
         self.status_text.setText("النظام آمن ومحمي بالكامل")
+        
+        f_safe = QFont(self.font_main_ar, 18, QFont.Weight.Bold)
+        f_safe.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+             
+        self.status_text.setFont(f_safe)
+        
         self.status_text.setStyleSheet(f"""
             color: #D4AF37; 
             font-size: 18px; 
@@ -2249,8 +2901,9 @@ class MainWindow(QMainWindow):
             background: transparent;
             border: none;
         """)
-        if hasattr(self, 'status_pulse_anim') and self.status_pulse_anim.state() != QPropertyAnimation.State.Running:
-            self.status_pulse_anim.start()
+        # Fix 6: Restart glow timer if stopped
+        if hasattr(self, 'status_glow_timer') and not self.status_glow_timer.isActive():
+            self.status_glow_timer.start(50)
 
     def update_software(self):
         UPDATE_URL = "http://yourserver.com/GoldenShield_Update.zip" 
@@ -2333,6 +2986,12 @@ class MainWindow(QMainWindow):
         txt = "حجب المواقع: ✅" if active else "حجب المواقع: ❌"
         self.btn_block.setText(txt)
         border_color = "#00FF00" if active else "#555"
+        
+        f_block = QFont(self.font_main_ar, 18, QFont.Weight.Bold)
+        f_block.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+             
+        self.btn_block.setFont(f_block)
+        
         self.btn_block.setStyleSheet(f"""
             QPushButton {{ background-color: rgba(255, 255, 255, 0.08); color: white; border: 1px solid {border_color}; padding: 0 20px; border-radius: 12px; text-align: left; font-size: 18px; font-weight: bold; font-family: '{self.font_main_ar}'; }} 
             QPushButton:hover {{ background-color: rgba(212, 175, 55, 0.3); border: 1px solid #D4AF37; padding-left: 30px; }}
@@ -2354,23 +3013,65 @@ class MainWindow(QMainWindow):
                 self.update_block_ui(True)
                 subprocess.run(['ipconfig', '/flushdns'], creationflags=0x08000000)
 
+    # =========================================================
+    # === USB Guard Toggle & Scan Methods ===
+    # =========================================================
+    def toggle_usb_guard(self):
+        """Toggle USB Guard protection on/off"""
+        self.is_usb_guard_active = not self.is_usb_guard_active
+        self.usb_guard_thread.set_enabled(self.is_usb_guard_active)
+        self.update_usb_guard_ui(self.is_usb_guard_active)
+        
+        status = "مفعّل" if self.is_usb_guard_active else "معطّل"
+        self.show_toast("حماية USB", f"حماية USB: {status}", "icons/usb.png")
+    
+    def update_usb_guard_ui(self, active):
+        """Update USB Guard button appearance"""
+        txt = "حماية USB: ✅" if active else "حماية USB: ❌"
+        self.btn_usb_guard.setText(txt)
+        border_color = "#00FF00" if active else "#555"
+        
+        f_usb = QFont(self.font_main_ar, 18, QFont.Weight.Bold)
+        f_usb.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+        self.btn_usb_guard.setFont(f_usb)
+        
+        self.btn_usb_guard.setStyleSheet(f"""
+            QPushButton {{ background-color: rgba(255, 255, 255, 0.08); color: white; border: 1px solid {border_color}; padding: 0 20px; border-radius: 12px; text-align: left; font-size: 18px; font-weight: bold; font-family: '{self.font_main_ar}'; }} 
+            QPushButton:hover {{ background-color: rgba(212, 175, 55, 0.3); border: 1px solid #D4AF37; padding-left: 30px; }}
+        """)
+    
+    def on_usb_scan_request(self, drive_path):
+        """Handle USB scan request from USB Guard thread"""
+        self.play_sound("alert1.mp3")
+        
+        # Extract drive letter and get label
+        drive_letter = drive_path[0] if drive_path else "?"
+        drive_label = self.usb_guard_thread._get_drive_label(drive_letter)
+        
+        # Show Avast-style notification popup (bottom right corner)
+        self.usb_popup = USBNotificationPopup(drive_letter, drive_label, drive_path)
+        self.usb_popup.scan_requested.connect(lambda path: self.start_scan(full=False, custom_path=path))
+        self.usb_popup.show()
+    # =========================================================
+
     def setup_tray(self):
         self.tray = QSystemTrayIcon(self)
         self.tray.setIcon(QIcon("icon.ico") if os.path.exists("icon.ico") else QIcon("icons/clean.png"))
         menu = QMenu()
         
+        # تم تطبيق الخطوط هنا لزيادة وضوح قائمة شريط المهام
         menu.setStyleSheet("""
             QMenu {
                 background-color: #2b2b2b;
                 color: white;
                 border: 1px solid #D4AF37;
-                font-family: 'Arial';
-                font-size: 16px;
+                font-family: 'Noto Kufi Arabic', 'Arial'; /* إعطاء الأولوية للخط العربي الواضح */
+                font-size: 14px; 
                 font-weight: bold;
                 padding: 5px;
             }
             QMenu::item {
-                padding: 10px 25px;
+                padding: 8px 20px;
             }
             QMenu::item:selected {
                 background-color: #D4AF37;
@@ -2401,19 +3102,36 @@ class MainWindow(QMainWindow):
         self.toast.show_message(t, m, target_icon)
 
     # === تحسين: إيقاف الرسوم المتحركة عند التصغير (وضع توفير الطاقة) ===
+    # Fix 5: Stop ALL child timers when minimized
     def changeEvent(self, event):
         if event.type() == QEvent.Type.WindowStateChange:
             if self.isMinimized():
                 self.anim_timer.stop() 
+                self.stats_timer.stop() # توقف عن تحديث إحصائيات النظام
+                # Fix 5: Stop status glow timer
+                if hasattr(self, 'status_glow_timer'):
+                    self.status_glow_timer.stop()
+                # Fix 5: Stop all dashboard animations including children
+                self.dashboard_frame.stop_all_animations()
                 self.show_toast(APP_NAME, "البرنامج يعمل في الخلفية بوضع توفير الطاقة...", "icons/main.png")
             else:
                 if not self.anim_timer.isActive():
                     self.anim_timer.start(40) 
+                    self.stats_timer.start(5000) # استئناف تحديث إحصائيات النظام
+                    # Fix 5: Restart status glow timer
+                    if hasattr(self, 'status_glow_timer'):
+                        self.status_glow_timer.start(50)
+                    # Fix 5: Restart all dashboard animations including children
+                    self.dashboard_frame.start_all_animations()
         super().changeEvent(event)
         
     def closeEvent(self, e): 
         self.conn_monitor_thread.stop() 
         self.conn_monitor_thread.wait()
+        
+        if hasattr(self, 'usb_guard_thread'):
+            self.usb_guard_thread.stop()
+            self.usb_guard_thread.wait()
         
         if hasattr(self, 'proc_guard'):
             self.proc_guard.stop()
@@ -2435,10 +3153,25 @@ class MainWindow(QMainWindow):
             self.oldPos = e.globalPosition().toPoint()
 
 if __name__ == "__main__":
+    # Fix 12: Enable hardware acceleration hints
+    # Use OpenGL for rendering if available (reduces CPU load)
+    try:
+        from PyQt6.QtQuick import QSGRendererInterface
+        QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseDesktopOpenGL)
+    except:
+        pass
+    
+    # Alternative: Use software OpenGL if desktop OpenGL not available
+    # QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseSoftwareOpenGL)
+    
     if hasattr(Qt.HighDpiScaleFactorRoundingPolicy, 'PassThrough'):
         QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     
     app = QApplication(sys.argv)
+    
+    # Fix 10: Preload all common icons at startup (done once)
+    ImageCache.preload_common_icons()
+    
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
